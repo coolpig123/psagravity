@@ -33,6 +33,14 @@ const OSM_STYLE: maplibregl.StyleSpecification = {
 }
 const MAX_AREA_KM2 = 400 // above this the area is shown in red
 const DEFAULT_START = '2026-08-09T21:00Z' // Bug Fire, first afternoon: easy to test with
+// ?demo=carmel on the static site: one fixed scenario for user interviews. A hypothetical fire on the Carmel is already
+// drawn, only Predict is left to press, and the map opens on the chance within 6 h (not the CA steps, which are not hours).
+const DEMO = STATIC && new URLSearchParams(window.location.search).get('demo') === 'carmel'
+const DEMO_START = '2026-08-02T12:00Z'
+const DEMO_POLYGON: Point[] = [
+  [34.996, 32.7523], [34.9979, 32.7516], [34.9987, 32.75], [34.9979, 32.7484],
+  [34.996, 32.7477], [34.9941, 32.7484], [34.9933, 32.75], [34.9941, 32.7516],
+]
 const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] }
 
 // Where the Python server is: same origin by default (Vite proxy in npm run dev). The GitHub Pages build has no
@@ -101,6 +109,7 @@ type Prediction = {
 
 // What the prediction cells are coloured by: CA chance (p), median arrival hours (t50), or chance within N h.
 type View = 'p' | 'pe' | 't50' | 'p6' | 'p12' | 'p24' | 'p48'
+const VIEWS: View[] = DEMO ? ['p6', 'p12', 'p24'] : ['p', 'pe', 't50', 'p6', 'p12', 'p24', 'p48']
 const VIEW_LABELS: Record<View, string> = {
   p: 'Chance of burning (CA steps)',
   pe: 'Chance the fire ever gets there',
@@ -122,10 +131,10 @@ function viewPaint(view: View) {
     ? ['interpolate', ['linear'], value, 0, 0.9, 48, 0.7, 96, 0.45]
     : ['interpolate', ['linear'], value, 0, 0.45, 0.3, 0.75, 1, 0.9]) as unknown as maplibregl.ExpressionSpecification
   // arrival view: the time if the fire gets there, so only cells it has a real chance (>= 10%) to reach;
-  // chance views: hide ~0 chances
+  // chance views: hide ~0 chances (demo: under 5%, or the 1-2% cells paint the whole area yellow)
   const filter = (view === 't50'
     ? ['>=', ['coalesce', ['get', 'pe'], 0], 0.1]
-    : ['>', ['coalesce', ['get', view], 0], 0.01]) as unknown as maplibregl.FilterSpecification
+    : ['>', ['coalesce', ['get', view], 0], DEMO ? 0.05 : 0.01]) as unknown as maplibregl.FilterSpecification
   return { ramp, opacity, filter }
 }
 
@@ -223,24 +232,24 @@ function App() {
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
   const [loaded, setLoaded] = useState(false)
-  const [points, setPoints] = useState<Point[]>([]) // outline order
+  const [points, setPoints] = useState<Point[]>(DEMO ? DEMO_POLYGON : []) // outline order
   const [history, setHistory] = useState<Point[][]>([]) // outline before each add / move, for Undo
-  const [mode, setMode] = useState<Mode>('idle')
+  const [mode, setMode] = useState<Mode>(DEMO ? 'locked' : 'idle')
   const [showRegions, setShowRegions] = useState(false)
   const modeRef = useRef(mode)
   modeRef.current = mode
   const pointsRef = useRef(points)
   pointsRef.current = points
-  const [start, setStart] = useState(DEFAULT_START) // UTC time the prediction starts
+  const [start, setStart] = useState(DEMO ? DEMO_START : DEFAULT_START) // UTC time the prediction starts
   const [weatherSource, setWeatherSource] = useState<'auto' | 'meteomatics' | 'rtma' | 'gfs' | 'era5_land'>('auto')
   const [forecastHours, setForecastHours] = useState(6)
   const [prediction, setPrediction] = useState<Prediction | null>(null)
   const [predicting, setPredicting] = useState(false)
   const [error, setError] = useState('')
-  const [view, setView] = useState<View>('p')
+  const [view, setView] = useState<View>(DEMO ? 'p6' : 'p')
   const requestId = useRef(0) // answers of older requests (polygon cleared or redrawn meanwhile) are dropped
   const windLayer = useRef<WindLayer | null>(null)
-  const [showWind, setShowWind] = useState(true)
+  const [showWind, setShowWind] = useState(!DEMO) // demo: off, so the map shows one thing
   const [wind, setWind] = useState<WindGrid | null>(null)
   const [windStatus, setWindStatus] = useState<WindStatus>({ state: 'idle' })
   const windRequest = useRef(0) // same as requestId, for the wind
@@ -263,7 +272,7 @@ function App() {
     staticIndex()
       .then((index) => {
         setSite(index)
-        if (index.default_start_utc && !startEdited.current) setStart(index.default_start_utc)
+        if (index.default_start_utc && !startEdited.current && !DEMO) setStart(index.default_start_utc)
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
     return stop
@@ -274,7 +283,8 @@ function App() {
     const map = mapRef.current
     if (!site || !loaded || !map) return
     const [w, s, e, n] = site.bbox
-    map.fitBounds([[w, s], [e, n]], { padding: 20, duration: 0 })
+    if (DEMO) map.jumpTo({ center: [34.996, 32.75], zoom: 12.5 })
+    else map.fitBounds([[w, s], [e, n]], { padding: 20, duration: 0 })
     map.getSource<maplibregl.GeoJSONSource>('static-area')?.setData({
       type: 'Feature',
       properties: {},
@@ -394,8 +404,10 @@ function App() {
       if (!q) return
       const arrival = q.pe !== undefined
       const html =
-        `<b>Chance of burning (CA steps):</b> ${fmtPct(q.p)}` +
-        (arrival
+        (DEMO ? '' : `<b>Chance of burning (CA steps):</b> ${fmtPct(q.p)}`) +
+        (DEMO
+          ? `<b>Chance within</b> 6 h ${fmtPct(q.p6)} · 12 h ${fmtPct(q.p12)} · 24 h ${fmtPct(q.p24)}`
+          : arrival
           ? `<br><b>Chance the fire ever gets here:</b> ${fmtPct(q.pe)}` +
             (q.t50 === null || q.t50 === undefined
               ? '<br><b>Arrival, if it does:</b> no estimate (the chance hardly grows over 6–48 h)'
@@ -622,8 +634,9 @@ function App() {
   })()
 
   // One-line hint for the next step, shown under the toolbar.
-  const hint =
-    mode === 'idle'
+  const hint = DEMO
+    ? 'The red outline is a fire burning now. Press Predict to see where it is likely to be in 6 hours.'
+    : mode === 'idle'
       ? site
         ? `Click Draw and outline a fire inside the dashed green box. This site runs in your browser on data downloaded for ${site.name} (weather ${periodText(site)}): no server, no login.`
         : 'Click Draw to start a polygon.'
@@ -702,6 +715,7 @@ ${err instanceof Error ? err.message : err}`)
         <div className="tagline">Predict the spread, protect the people.</div>
       </header>
       <div className="toolbar">
+        {!DEMO && (<>
         <button className="primary" onClick={draw} disabled={mode === 'drawing'}><Pencil />Draw</button>
         <button onClick={finish} disabled={mode !== 'drawing' || points.length < 3}><Check />Finish</button>
         <button onClick={undo} disabled={mode !== 'drawing' || history.length === 0}><Undo2 />Undo</button>
@@ -710,10 +724,12 @@ ${err instanceof Error ? err.message : err}`)
           <Download />
           {extracting ? 'Extracting…' : 'Extract Data'}
         </button>
+        </>)}
         <label className="start">
           Start (UTC)
           <input
             value={start}
+            readOnly={DEMO}
             onChange={(e) => {
               startEdited.current = true
               setStart(e.target.value)
@@ -722,6 +738,7 @@ ${err instanceof Error ? err.message : err}`)
             size={18}
           />
         </label>
+        {!DEMO && (<>
         <label className="start">
           Weather
           <select value={weatherSource} onChange={(e) => setWeatherSource(e.target.value as typeof weatherSource)}>
@@ -743,6 +760,7 @@ ${err instanceof Error ? err.message : err}`)
             style={{ width: '3.5rem' }}
           />
         </label>
+        </>)}
         <button
           className="primary"
           onClick={predict}
@@ -758,6 +776,11 @@ ${err instanceof Error ? err.message : err}`)
           </span>
         )}
       </div>
+      {DEMO && (
+        <div className="demo-note" dir="rtl">
+          אב-טיפוס למחקר. השריפה היפותטית, והתחזית אינה מיועדת לשימוש מבצעי.
+        </div>
+      )}
       <div className="hint">{hint}</div>
       <div className="map-wrap">
         <div ref={container} className="map" />
@@ -799,7 +822,20 @@ ${err instanceof Error ? err.message : err}`)
         {STATIC && !predicting && !extracting && pythonStatus && <p className="note">{pythonStatus}</p>}
         {extracted && <pre className="extracted">{extracted}</pre>}
         {error && <p className="error">Prediction failed: {error}</p>}
-        {s && (
+        {s && DEMO && (
+          <>
+            <p>
+              <b>Most likely spread:</b> {s.main_direction}
+              {' · '}
+              <b>Expected new burned area:</b> {s.arrival_area_6h_km2?.toFixed(1)} km² within 6 h,{' '}
+              {s.arrival_area_12h_km2?.toFixed(1)} km² within 12 h, {s.arrival_area_24h_km2?.toFixed(1)} km² within 24 h
+            </p>
+            {s.notes
+              .filter((note) => !note.startsWith('active front skipped')) // always so on this site: no VIIRS detections
+              .map((note, i) => <p key={i} className="note">Note: {note}</p>)}
+          </>
+        )}
+        {s && !DEMO && (
           <>
             <p>
               <b>Most likely spread:</b>{' '}
@@ -857,12 +893,15 @@ ${err instanceof Error ? err.message : err}`)
             {[s.weather_note, ...s.notes].filter(Boolean).map((note, i) => (
               <p key={i} className="note">Note: {note}</p>
             ))}
+          </>
+        )}
+        {s && (
             <p className="legend">
               {s.arrival && (
                 <label className="view">
                   Show{' '}
                   <select value={view} onChange={(e) => setView(e.target.value as View)}>
-                    {(Object.keys(VIEW_LABELS) as View[]).map((v) => (
+                    {VIEWS.map((v) => (
                       <option key={v} value={v}>{VIEW_LABELS[v]}</option>
                     ))}
                   </select>
@@ -877,9 +916,9 @@ ${err instanceof Error ? err.message : err}`)
               {view !== 'p' && view !== 't50' && (
                 <>{VIEW_LABELS[view]} <span className="ramp" /> 0 → 1</>
               )}
+              {DEMO && ' · chances under 5% are not shown'}
               {' · click a cell for its numbers'}
             </p>
-          </>
         )}
       </div>
     </div>
